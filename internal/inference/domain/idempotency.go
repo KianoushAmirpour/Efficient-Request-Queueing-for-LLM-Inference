@@ -5,11 +5,12 @@ import "time"
 type IdempotencyAction string
 
 const (
-	ActionNew               IdempotencyAction = "NEW"
-	ActionDuplicateInFlight IdempotencyAction = "DUPLICATE_IN_FLIGHT"
-	ActionReplay            IdempotencyAction = "REPLAY"
-	ActionUnknown           IdempotencyAction = "UNKNOWN_STATE"
-	ActionFailed            IdempotencyAction = "FAILED"
+	ActionNew                 IdempotencyAction = "NEW"
+	ActionFingerprintMismatch IdempotencyAction = "FINGERPRINT_MISMATCH"
+	ActionDuplicateInFlight   IdempotencyAction = "DUPLICATE_IN_FLIGHT"
+	ActionReplay              IdempotencyAction = "REPLAY"
+	ActionUnknown             IdempotencyAction = "UNKNOWN_STATE"
+	ActionFailed              IdempotencyAction = "FAILED"
 )
 
 type IdempotencyResult struct {

@@ -60,14 +60,19 @@ func (i *SubmitInferenceUseCase) Submit(ctx context.Context, inferenceInput *dom
 	}
 	validatedTask.UserID = userID
 
-	idempotentResult, idempotencyErr := i.idempotencyService.ClaimOrGet(ctx, userID, idempotencyHeader, i.config.IdempotencyTTL)
+	idempotentResult, idempotencyErr := i.idempotencyService.ClaimOrGet(ctx, userID, idempotencyHeader, validatedTask.Fingerprint(), i.config.IdempotencyTTL)
 	if idempotencyErr != nil {
 		return "", sharederr.EnsureAppError(idempotencyErr, inferencePublic.ErrCodeCheckIdempotencyFailed, ErrTypeInference)
 	}
 	switch idempotentResult.Action {
 	case domain.ActionNew:
 	case domain.ActionDuplicateInFlight:
+		if idempotentResult.JobID != "" {
+			return idempotentResult.JobID, nil
+		}
 		return "", sharederr.EnsureAppError(idempotentResult.Err, inferencePublic.ErrCodeIdempotencyConflict, ErrTypeInference)
+	case domain.ActionFingerprintMismatch:
+		return "", sharederr.EnsureAppError(idempotentResult.Err, inferencePublic.ErrCodeIdempotencyPayloadMismatch, ErrTypeInference)
 	case domain.ActionReplay:
 		return idempotentResult.JobID, nil
 	case domain.ActionUnknown:
@@ -81,18 +86,19 @@ func (i *SubmitInferenceUseCase) Submit(ctx context.Context, inferenceInput *dom
 	hashRequest := i.hashService.HashRequest(validatedTask.GenerateKey())
 	coalescingDecision, coalescingErr := i.coalescingService.TryCoalesce(ctx, userID, hashRequest, i.config.CoalescingTTL)
 	if coalescingErr != nil {
+		i.releaseIdempotencyClaim(ctx, userID, idempotencyHeader)
 		return "", sharederr.EnsureAppError(coalescingErr, inferencePublic.ErrCodeTryCoalescingFailed, ErrTypeInference)
 	}
 
 	if coalescingDecision.Action == domain.REJECTED || coalescingDecision.Action == domain.UNKNOWN {
+		i.releaseIdempotencyClaim(ctx, userID, idempotencyHeader)
 		return "", sharederr.EnsureAppError(coalescingDecision.Error, inferencePublic.ErrCodeCoalescingRejected, ErrTypeInference)
 	}
 
-	compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-	defer compensationCancel()
-
 	admittedReq, admitErr := i.admissionService.Admit(ctx, validatedTask)
 	if admitErr != nil {
+		compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer compensationCancel()
 		err := i.cleanupClaims(compensationCtx, userID, idempotencyHeader, hashRequest)
 		if err != nil {
 			return "", err
@@ -102,30 +108,36 @@ func (i *SubmitInferenceUseCase) Submit(ctx context.Context, inferenceInput *dom
 
 	job, err := i.jobService.Create(ctx, admittedReq)
 	if err != nil {
-		err := i.cleanupClaims(compensationCtx, userID, idempotencyHeader, hashRequest)
-		if err != nil {
-			return "", err
+		compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer compensationCancel()
+		if cleanupErr := i.cleanupClaims(compensationCtx, userID, idempotencyHeader, hashRequest); cleanupErr != nil {
+			return "", cleanupErr
 		}
 		return "", sharederr.EnsureAppError(err, inferencePublic.ErrCodeJobCreationFailed, ErrTypeInference)
 	}
 
 	err = i.idempotencyService.SetJobID(ctx, userID, idempotencyHeader, job.JobID)
 	if err != nil {
+		compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer compensationCancel()
 		if markErr := i.jobService.MarkFailed(compensationCtx, job.JobID, job.CurrentAttempt); markErr != nil {
 			i.logger.WarnContext(compensationCtx, "failed to compensate job after idempotency binding failure", "job.id", job.JobID, "error", markErr)
 		}
-		err := i.cleanupClaims(compensationCtx, userID, idempotencyHeader, hashRequest)
-		if err != nil {
-			return "", err
+		if cleanupErr := i.cleanupClaims(compensationCtx, userID, idempotencyHeader, hashRequest); cleanupErr != nil {
+			return "", cleanupErr
 		}
 		return "", sharederr.EnsureAppError(err, inferencePublic.ErrCodeCheckIdempotencyFailed, ErrTypeInference)
 	}
 
 	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 8*time.Second {
+		compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer compensationCancel()
 		if markErr := i.jobService.MarkFailed(compensationCtx, job.JobID, job.CurrentAttempt); markErr != nil {
 			i.logger.WarnContext(compensationCtx, "failed to mark queue-full job failed", "job.id", job.JobID, "error", markErr)
 		}
-		_ = i.idempotencyService.TransitionStatus(compensationCtx, job.JobID, "failed")
+		if transitionErr := i.idempotencyService.TransitionStatus(compensationCtx, job.JobID, "failed"); transitionErr != nil {
+			i.logger.WarnContext(compensationCtx, "failed to mark idempotency as failed", "job.id", job.JobID, "error", transitionErr)
+		}
 		remCoalErr := i.coalescingService.Delete(compensationCtx, userID, hashRequest)
 		if remCoalErr != nil {
 			i.logger.WarnContext(ctx, "failed to delete coalescing key after queue-full rejection", "error", remCoalErr)
@@ -144,10 +156,14 @@ func (i *SubmitInferenceUseCase) Submit(ctx context.Context, inferenceInput *dom
 		})
 	if err != nil {
 		if errors.Is(err, domain.ErrQueueFull) {
+			compensationCtx, compensationCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer compensationCancel()
 			if markErr := i.jobService.MarkFailed(compensationCtx, job.JobID, job.CurrentAttempt); markErr != nil {
 				i.logger.WarnContext(ctx, "failed to mark queue-full job failed", "job.id", job.JobID, "error", markErr)
 			}
-			_ = i.idempotencyService.TransitionStatus(compensationCtx, job.JobID, "failed")
+			if transitionErr := i.idempotencyService.TransitionStatus(compensationCtx, job.JobID, "failed"); transitionErr != nil {
+				i.logger.WarnContext(compensationCtx, "failed to mark idempotency as failed", "job.id", job.JobID, "error", transitionErr)
+			}
 			remCoalErr := i.coalescingService.Delete(compensationCtx, userID, hashRequest)
 			if remCoalErr != nil {
 				i.logger.WarnContext(ctx, "failed to delete coalescing key after queue-full rejection", "error", remCoalErr)
@@ -160,6 +176,14 @@ func (i *SubmitInferenceUseCase) Submit(ctx context.Context, inferenceInput *dom
 		i.metrics.JobAccepted()
 	}
 	return job.JobID, nil
+}
+
+func (i *SubmitInferenceUseCase) releaseIdempotencyClaim(ctx context.Context, userID, idempotencyHeader string) {
+	compensationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := i.idempotencyService.Delete(compensationCtx, userID, idempotencyHeader); err != nil {
+		i.logger.WarnContext(compensationCtx, "failed to delete idempotency key after coalescing failure", "error", err)
+	}
 }
 
 func (i *SubmitInferenceUseCase) cleanupClaims(ctx context.Context, userID, idempotencyHeader string, hashRequest uint64) error {

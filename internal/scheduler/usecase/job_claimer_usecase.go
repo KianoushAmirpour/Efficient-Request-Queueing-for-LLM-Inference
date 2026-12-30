@@ -27,14 +27,11 @@ func (d *JobClaimerUseCase) NextJob(ctx context.Context, workerID int) (*public.
 	if err != nil {
 		return nil, sharederr.EnsureAppError(err, public.ErrCodeJobClaimerFailed, ErrTypeScheduler)
 	}
-	if dequeueResult != nil {
-		if dequeueResult.JobID != "" {
-			d.metrics.ObserveQueueWaitDuration(dequeueResult.QueueWait)
-		}
-	}
-
 	if dequeueResult == nil || dequeueResult.JobID == "" {
 		return nil, nil
+	}
+	if d.metrics != nil {
+		d.metrics.ObserveQueueWaitDuration(dequeueResult.QueueWait)
 	}
 
 	return &public.NextJobClaim{JobID: dequeueResult.JobID, UserID: dequeueResult.UserID}, nil

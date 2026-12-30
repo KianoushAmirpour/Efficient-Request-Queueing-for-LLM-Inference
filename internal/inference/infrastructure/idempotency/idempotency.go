@@ -32,14 +32,16 @@ var (
 -- KEYS[1]: idempotency key
 -- ARGV[1]: TTL in seconds
 -- ARGV[2]: current timestamp
+-- ARGV[3]: request fingerprint
 
 local key = KEYS[1]
 local ttl = tonumber(ARGV[1])
 local now = ARGV[2]
+local fingerprint = ARGV[3]
 
 -- Single atomic write of all fields, guarded by existence check
 if redis.call("EXISTS", key) == 0 then
-  redis.call("HSET", key, "status", "in_flight", "created_at", now)
+  redis.call("HSET", key, "status", "in_flight", "created_at", now, "fingerprint", fingerprint)
   redis.call("EXPIRE", key, ttl)
   return {"NEW", "in_flight", now, ""}
 end
@@ -48,6 +50,11 @@ end
 local status = redis.call("HGET", key, "status")
 local created_at = redis.call("HGET", key, "created_at") or ""
 local job_id = redis.call("HGET", key, "job_id") or ""
+
+-- Legacy records without a fingerprint cannot safely be replayed.
+if redis.call("HGET", key, "fingerprint") ~= fingerprint then
+  return {"FINGERPRINT_MISMATCH", status or "missing", created_at, job_id}
+end
 
 if status == "in_flight" then
   return {"DUPLICATE_IN_FLIGHT", status, created_at, job_id}
@@ -127,8 +134,12 @@ func (r *RedisStore) ClaimOrGet(
 	ctx context.Context,
 	userID string,
 	idempotencyHeader string,
+	fingerprint string,
 	ttl time.Duration,
 ) (*domain.IdempotencyResult, error) {
+	if fingerprint == "" {
+		return nil, fmt.Errorf("request fingerprint must not be empty")
+	}
 
 	idempotentKey := buildIdempotencyKey(userID, idempotencyHeader)
 
@@ -140,6 +151,7 @@ func (r *RedisStore) ClaimOrGet(
 		[]string{idempotentKey},
 		int(ttl.Seconds()),
 		now,
+		fingerprint,
 	).Result()
 	if err != nil {
 		return nil, fmt.Errorf("claim or get idempotency record: %w", err)
@@ -163,6 +175,11 @@ func (r *RedisStore) ClaimOrGet(
 	expiresAt := createdAt.Add(ttl)
 
 	switch action {
+	case "FINGERPRINT_MISMATCH":
+		return &domain.IdempotencyResult{
+			Action: domain.ActionFingerprintMismatch,
+			Err:    fmt.Errorf("idempotency key is associated with a different or unverifiable request"),
+		}, nil
 	case "NEW":
 		return &domain.IdempotencyResult{
 			Action:    domain.ActionNew,

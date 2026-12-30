@@ -115,4 +115,4 @@ test_unit: ## Run all internal unit tests
 	$(GO) test ./internal/... -count=1
 
 test_all: ## Run all unit, integration, and concurrency tests
-	$(GO) test ./internal/... ./tests/integration/... ./tests/concurrency/... -count=1
+	$(GO) test -p 1 ./internal/... ./tests/integration/... ./tests/concurrency/... -count=1

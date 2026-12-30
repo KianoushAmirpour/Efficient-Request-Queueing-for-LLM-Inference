@@ -26,7 +26,7 @@ func (concurrencyUsers) GetUserPolicy(context.Context, string) (domain.UserPolic
 func newConcurrencyService(t *testing.T, client *redis.Client) public.Admitter {
 	t.Helper()
 	module, err := admission.NewAdmissionModule(
-		admission.AdmissionDeps{RedisClient: client, UserPolicyReader: concurrencyUsers{}},
+		admission.AdmissionDeps{RedisClient: client, UserPolicyReader: concurrencyUsers{}, Metrics: testenv.NoopAdmissionMetrics{}},
 		admission.AdmissionConfig{
 			RateLimit: admissionConfig.RateLimitConfig{
 				Free:    admissionConfig.RateLimit{Capacity: 5, RefillRate: 1, Ttl: time.Minute},

@@ -14,7 +14,9 @@ const (
 
 	MsgUnauthorized = "Authentication is required to submit inference requests. Your session may have expired or the provided token is invalid. Please sign in again and include a valid authentication token."
 
-	MsgIdempotencyConflict = "A request with the same idempotency key is already in progress. Wait for the current request to complete before retrying, or submit a new request with a different idempotency key."
+	MsgIdempotencyConflict = "A request with the same idempotency key is being prepared. Retry shortly with the same key."
+
+	MsgIdempotencyPayloadMismatch = "This idempotency key is associated with a different or unverifiable request. Use a new key for a new request."
 
 	MsgRateLimited = "You have exceeded your allowed request rate. Please wait a moment before submitting another request. Consider upgrading your tier for higher rate limits."
 
@@ -38,17 +40,18 @@ const (
 )
 
 var InferenceCodeRegistry = sharederr.CodeRegistry{
-	inferencePublic.ErrCodeIdempotencyConflict:    sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgIdempotencyConflict},
-	inferencePublic.ErrCodeCheckIdempotencyFailed: sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
-	inferencePublic.ErrCodeTryCoalescingFailed:    sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
-	inferencePublic.ErrCodeCoalescingRejected:     sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgCoalescingRejected},
-	inferencePublic.ErrCodeRequestValidation:      sharederr.ErrorMeta{StatusCode: http.StatusBadRequest, Message: MsgValidationFailed},
-	inferencePublic.ErrCodeJobCreationFailed:      sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
-	inferencePublic.ErrCodeIdempotencyKeyMissing:  sharederr.ErrorMeta{StatusCode: http.StatusBadRequest, Message: MsgIdempotencyKeyRequired},
-	inferencePublic.ErrCodeIdempotencyUnknown:     sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
-	inferencePublic.ErrCodeAdmissionFailed:        sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
-	inferencePublic.ErrCodeIdempotencyJobFailed:   sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgIdempotencyFailed},
-	inferencePublic.ErrCodeSubmitDeadlineExceeded: sharederr.ErrorMeta{StatusCode: http.StatusServiceUnavailable, Message: MsgSubmitDeadlineExceeded},
+	inferencePublic.ErrCodeIdempotencyPayloadMismatch: sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgIdempotencyPayloadMismatch},
+	inferencePublic.ErrCodeIdempotencyConflict:        sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgIdempotencyConflict},
+	inferencePublic.ErrCodeCheckIdempotencyFailed:     sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
+	inferencePublic.ErrCodeTryCoalescingFailed:        sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
+	inferencePublic.ErrCodeCoalescingRejected:         sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgCoalescingRejected},
+	inferencePublic.ErrCodeRequestValidation:          sharederr.ErrorMeta{StatusCode: http.StatusBadRequest, Message: MsgValidationFailed},
+	inferencePublic.ErrCodeJobCreationFailed:          sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
+	inferencePublic.ErrCodeIdempotencyKeyMissing:      sharederr.ErrorMeta{StatusCode: http.StatusBadRequest, Message: MsgIdempotencyKeyRequired},
+	inferencePublic.ErrCodeIdempotencyUnknown:         sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
+	inferencePublic.ErrCodeAdmissionFailed:            sharederr.ErrorMeta{StatusCode: http.StatusInternalServerError, Message: sharederr.MsgServerError},
+	inferencePublic.ErrCodeIdempotencyJobFailed:       sharederr.ErrorMeta{StatusCode: http.StatusConflict, Message: MsgIdempotencyFailed},
+	inferencePublic.ErrCodeSubmitDeadlineExceeded:     sharederr.ErrorMeta{StatusCode: http.StatusServiceUnavailable, Message: MsgSubmitDeadlineExceeded},
 
 	admissionPublicAPI.ErrCodeInputToken:        sharederr.ErrorMeta{StatusCode: http.StatusRequestEntityTooLarge, Message: MsgInputTokenExceeded},
 	admissionPublicAPI.ErrCodeModelNotAllowed:   sharederr.ErrorMeta{StatusCode: http.StatusForbidden, Message: MsgModelNotAllowed},
