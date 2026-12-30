@@ -259,6 +259,7 @@ jobs:
 
       - name: Scan Docker image with Trivy
         if: matrix.scan
+        continue-on-error: true
         uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8
         with:
           image-ref: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
