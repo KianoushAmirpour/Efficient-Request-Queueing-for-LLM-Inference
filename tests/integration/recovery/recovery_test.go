@@ -96,8 +96,8 @@ func newHarness(t *testing.T) *harness {
 	queueAdapter := recoveryAdapters.NewSchedulerAdapter(sm.RecoveryService)
 	idempotencyAdapter := recoveryAdapters.NewIdempotencyStatusAdapter(ide)
 	eventsAdapter := recoveryAdapters.NewEventsAdapter(smStream.Publisher())
-	service := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, nil)
-	serviceB := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, nil)
+	service := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
+	serviceB := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
 	t.Cleanup(pg.Close)
 	return &harness{r: r, pg: pg, jobs: jm.JobCreator, reader: jm.JobReader, queue: sm.QueueService, claimer: sm.JobClaimerService, service: service, serviceB: serviceB, idem: ide}
 }
@@ -204,7 +204,7 @@ func seedIdem(t *testing.T, h *harness, uid, id string) {
 	c, cancel := ctx()
 	defer cancel()
 	key := "recovery-" + id
-	if _, err := h.idem.ClaimOrGet(c, uid, key, time.Hour); err != nil {
+	if _, err := h.idem.ClaimOrGet(c, uid, key, "recovery-test-fingerprint", time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.idem.SetJobID(c, uid, key, id); err != nil {

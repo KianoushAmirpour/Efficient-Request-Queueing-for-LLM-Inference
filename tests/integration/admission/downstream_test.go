@@ -2,6 +2,7 @@ package admission_test
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,61 @@ import (
 	sharederr "efficient-request-queueing-for-llm-inference/internal/shared/errors"
 	"efficient-request-queueing-for-llm-inference/tests/testenv"
 )
+
+type cleanupIdempotency struct {
+	fixedIdempotency
+	deleted    int
+	cleanupErr error
+}
+
+func (s *cleanupIdempotency) Delete(ctx context.Context, _, _ string) error {
+	s.deleted++
+	s.cleanupErr = ctx.Err()
+	return s.cleanupErr
+}
+
+type rejectingCoalescer struct {
+	fixedCoalescer
+	decision domain.CoalescingDecision
+	err      error
+	deleted  int
+	cancel   context.CancelFunc
+}
+
+func (s *rejectingCoalescer) TryCoalesce(context.Context, string, uint64, time.Duration) (domain.CoalescingDecision, error) {
+	s.cancel()
+	return s.decision, s.err
+}
+
+func (s *rejectingCoalescer) Delete(context.Context, string, uint64) error {
+	s.deleted++
+	return nil
+}
+
+func TestCoalescingFailureReleasesOnlyIdempotencyClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		decision domain.CoalescingDecision
+		err      error
+	}{
+		{name: "rejected", decision: domain.CoalescingDecision{Action: domain.REJECTED, Error: errors.New("rejected")}},
+		{name: "unknown", decision: domain.CoalescingDecision{Action: domain.UNKNOWN, Error: errors.New("unknown")}},
+		{name: "error", err: errors.New("coalescing failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			idem := &cleanupIdempotency{}
+			coal := &rejectingCoalescer{decision: tc.decision, err: tc.err, cancel: cancel}
+			uc := inferenceUsecase.NewInferenceUseCase(nil, idem, fixedHasher{}, coal, nil, nil,
+				inferenceConfig.InferenceConfig{}, slog.Default(), nil)
+			_, err := uc.Submit(ctx, &domain.InferenceInput{Prompt: "hello", Model: "model"}, "user", "key")
+			if err == nil || idem.deleted != 1 || idem.cleanupErr != nil || coal.deleted != 0 {
+				t.Fatalf("submission error=%v, idempotency deletes=%d, cleanup error=%v, coalescing deletes=%d", err, idem.deleted, idem.cleanupErr, coal.deleted)
+			}
+		})
+	}
+}
 
 type downstreamCounters struct {
 	created  atomic.Int32
@@ -36,7 +92,7 @@ func (d *downstreamCounters) TryEnqueue(context.Context, domain.InferenceJob) (b
 
 type fixedIdempotency struct{}
 
-func (fixedIdempotency) ClaimOrGet(context.Context, string, string, time.Duration) (*domain.IdempotencyResult, error) {
+func (fixedIdempotency) ClaimOrGet(context.Context, string, string, string, time.Duration) (*domain.IdempotencyResult, error) {
 	return &domain.IdempotencyResult{Action: domain.ActionNew}, nil
 }
 func (fixedIdempotency) SetJobID(context.Context, string, string, string) error { return nil }

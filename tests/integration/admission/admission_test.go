@@ -43,6 +43,7 @@ func newService(t *testing.T, client *redis.Client, freeCapacity, premiumCapacit
 	module, err := admission.NewAdmissionModule(
 		admission.AdmissionDeps{
 			RedisClient: client,
+			Metrics:     testenv.NoopAdmissionMetrics{},
 			UserPolicyReader: users{policies: map[string]domain.UserPolicy{
 				freeUser:       {Tier: "free"},
 				secondFreeUser: {Tier: "free"},

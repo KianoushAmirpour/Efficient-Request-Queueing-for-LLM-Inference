@@ -1,6 +1,9 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strconv"
 	"strings"
 )
 
@@ -20,6 +23,13 @@ type InferenceJob struct {
 	JobID          string
 	UserID         string
 	CurrentAttempt int
+}
+
+func (v *InferenceRequest) Fingerprint() string {
+	// Length-prefix the prompt so field boundaries are unambiguous.
+	content := strconv.Itoa(len(v.Prompt)) + ":" + v.Prompt + v.Model
+	digest := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(digest[:])
 }
 
 func (v *InferenceRequest) GenerateKey() string {
