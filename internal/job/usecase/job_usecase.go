@@ -173,6 +173,9 @@ func (u *JobUsecase) GetRetryPolicy(ctx context.Context, userID string) (public.
 func (u *JobUsecase) GetByID(ctx context.Context, jobID string) (public.JobSnapshot, error) {
 	job, err := u.jobRepo.JobByID(ctx, jobID)
 	if err != nil {
+		if errors.Is(err, jobDomain.ErrJobNotFound) {
+			return public.JobSnapshot{}, sharederr.EnsureAppError(err, public.ErrCodeJobNotFound, ErrTypeJob)
+		}
 		return public.JobSnapshot{}, err
 	}
 	return public.JobSnapshot{JobID: job.JobID, UserID: job.UserID, Status: string(job.Status), RetryCount: int(job.CurrentAttempt), CreatedAt: job.CreatedAt}, nil

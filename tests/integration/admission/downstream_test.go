@@ -38,12 +38,12 @@ type rejectingCoalescer struct {
 	cancel   context.CancelFunc
 }
 
-func (s *rejectingCoalescer) TryCoalesce(context.Context, string, uint64, time.Duration) (domain.CoalescingDecision, error) {
+func (s *rejectingCoalescer) TryCoalesce(context.Context, string, uint64, string, time.Duration) (domain.CoalescingDecision, error) {
 	s.cancel()
 	return s.decision, s.err
 }
 
-func (s *rejectingCoalescer) Delete(context.Context, string, uint64) error {
+func (s *rejectingCoalescer) Delete(context.Context, string, uint64, string) error {
 	s.deleted++
 	return nil
 }
@@ -66,7 +66,11 @@ func TestCoalescingFailureReleasesOnlyIdempotencyClaim(t *testing.T) {
 			uc := inferenceUsecase.NewInferenceUseCase(nil, idem, fixedHasher{}, coal, nil, nil,
 				inferenceConfig.InferenceConfig{}, slog.Default(), nil)
 			_, err := uc.Submit(ctx, &domain.InferenceInput{Prompt: "hello", Model: "model"}, "user", "key")
-			if err == nil || idem.deleted != 1 || idem.cleanupErr != nil || coal.deleted != 0 {
+			wantDeletes := 0
+			if tc.err != nil || tc.decision.Action == domain.UNKNOWN {
+				wantDeletes = 1
+			}
+			if err == nil || idem.deleted != 1 || idem.cleanupErr != nil || coal.deleted != wantDeletes {
 				t.Fatalf("submission error=%v, idempotency deletes=%d, cleanup error=%v, coalescing deletes=%d", err, idem.deleted, idem.cleanupErr, coal.deleted)
 			}
 		})
@@ -101,10 +105,12 @@ func (fixedIdempotency) TransitionStatus(context.Context, string, string) error 
 
 type fixedCoalescer struct{}
 
-func (fixedCoalescer) TryCoalesce(context.Context, string, uint64, time.Duration) (domain.CoalescingDecision, error) {
+func (fixedCoalescer) TryCoalesce(context.Context, string, uint64, string, time.Duration) (domain.CoalescingDecision, error) {
 	return domain.CoalescingDecision{Action: domain.PROCEED}, nil
 }
-func (fixedCoalescer) Delete(context.Context, string, uint64) error { return nil }
+func (fixedCoalescer) Delete(context.Context, string, uint64, string) error          { return nil }
+func (fixedCoalescer) BindJob(context.Context, string, uint64, string, string) error { return nil }
+func (fixedCoalescer) ReleaseJob(context.Context, string) error                      { return nil }
 
 type fixedHasher struct{}
 

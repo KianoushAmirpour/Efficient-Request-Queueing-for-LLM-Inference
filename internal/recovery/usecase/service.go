@@ -20,6 +20,7 @@ type RecoveryService struct {
 	statuses      domain.StatusWriter
 	policies      domain.Policies
 	idempotency   domain.IdempotencyFailure
+	coalescing    domain.CoalescingLifecycle
 	events        domain.Events
 	interval      time.Duration
 	batch         int
@@ -37,6 +38,7 @@ func NewRecoveryService(
 	statuses domain.StatusWriter,
 	policies domain.Policies,
 	idempotency domain.IdempotencyFailure,
+	coalescing domain.CoalescingLifecycle,
 	events domain.Events,
 	interval time.Duration,
 	batch int,
@@ -51,6 +53,7 @@ func NewRecoveryService(
 		statuses:      statuses,
 		policies:      policies,
 		idempotency:   idempotency,
+		coalescing:    coalescing,
 		events:        events,
 		interval:      interval,
 		batch:         batch,
@@ -69,6 +72,10 @@ func (s *RecoveryService) ReconcileCompleted(ctx context.Context) (err error) {
 		job, err := s.jobs.ByID(ctx, id)
 		if err != nil {
 			if errors.Is(err, domain.ErrJobNotFound) {
+				if releaseErr := s.coalescing.ReleaseJob(ctx, id); releaseErr != nil {
+					s.logger.WarnContext(ctx, "failed to release missing completed job coalescing claim", "job.id", id, "error", releaseErr)
+					continue
+				}
 				_ = s.queue.RemoveCompletedJob(ctx, id)
 				s.logger.WarnContext(ctx, "failed to remove completed job in recovery phase", "job.id", id, "error", err)
 			}
@@ -81,8 +88,15 @@ func (s *RecoveryService) ReconcileCompleted(ctx context.Context) (err error) {
 			}
 			s.metrics.JobCompleted()
 		}
-		if _, err := s.idempotency.TransitionStatus(ctx, id, "completed"); err != nil {
-			s.logger.WarnContext(ctx, "failed to update idempotency status in recovery phase", "job.id", id, "error", err)
+		_, idemErr := s.idempotency.TransitionStatus(ctx, id, "completed")
+		if idemErr != nil {
+			s.logger.WarnContext(ctx, "failed to update idempotency status in recovery phase", "job.id", id, "error", idemErr)
+		}
+		coalErr := s.coalescing.ReleaseJob(ctx, id)
+		if coalErr != nil {
+			s.logger.WarnContext(ctx, "failed to release coalescing in recovery phase", "job.id", id, "error", coalErr)
+		}
+		if idemErr != nil || coalErr != nil {
 			continue
 		}
 		if err := s.events.Close(ctx, id); err != nil {
@@ -107,6 +121,17 @@ func (s *RecoveryService) SweepOrphans(ctx context.Context) (err error) {
 		return sharederr.EnsureAppError(err, recoveryErr.ErrCodeOrphanSweepFailed, ErrTypeRecovery)
 	}
 	for _, job := range jobs {
+		ready, err := s.coalescing.RestoreJob(ctx, job.JobID, job.UserID)
+		if err != nil {
+			s.logger.WarnContext(ctx, "orphan coalescing restoration failed", "job.id", job.JobID, "error", err)
+			continue
+		}
+		if !ready {
+			// A live reservation or another active job owns this content. Defer
+			// the orphan until the association is available.
+			s.logger.DebugContext(ctx, "orphan deferred due to active coalescing claim", "job.id", job.JobID)
+			continue
+		}
 		queued, err := s.queue.EnqueueIfAbsent(ctx, job.JobID, job.UserID, s.queueCapacity)
 		if err != nil {
 			s.logger.WarnContext(ctx, "orphan enqueue failed", "job.id", job.JobID, "error", err)
@@ -138,6 +163,9 @@ func (s *RecoveryService) recoverOne(ctx context.Context, id string, cutoff int6
 	job, err := s.jobs.ByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, domain.ErrJobNotFound) {
+			if releaseErr := s.coalescing.ReleaseJob(ctx, id); releaseErr != nil {
+				return releaseErr
+			}
 			_, removeErr := s.queue.RemoveIfExpired(ctx, id, cutoff)
 			return sharederr.EnsureAppError(removeErr, recoveryErr.ErrCodeQueueRecoveryFailed, ErrTypeRecovery)
 		}
@@ -145,6 +173,9 @@ func (s *RecoveryService) recoverOne(ctx context.Context, id string, cutoff int6
 	}
 
 	if job.Status != domain.StatusCreated {
+		if err := s.coalescing.ReleaseJob(ctx, id); err != nil {
+			return err
+		}
 		_, err = s.queue.RemoveIfExpired(ctx, id, cutoff)
 		return sharederr.EnsureAppError(err, recoveryErr.ErrCodeQueueRecoveryFailed, ErrTypeRecovery)
 	}
@@ -168,13 +199,22 @@ func (s *RecoveryService) recoverOne(ctx context.Context, id string, cutoff int6
 			return sharederr.NewAppError(recoveryErr.ErrCodeJobStatusUpdateFailed, ErrTypeRecovery, err)
 		}
 		s.metrics.JobFailed()
-		if _, err = s.idempotency.TransitionStatus(ctx, id, "failed"); err != nil {
-			return sharederr.NewAppError(recoveryErr.ErrCodeIdempotencyUpdateFailed, ErrTypeRecovery, err)
+		_, idemErr := s.idempotency.TransitionStatus(ctx, id, "failed")
+		if idemErr != nil {
+			s.logger.WarnContext(ctx, "failed to update failed job idempotency", "job.id", id, "error", idemErr)
+		}
+		coalErr := s.coalescing.ReleaseJob(ctx, id)
+		if coalErr != nil {
+			s.logger.WarnContext(ctx, "failed to release failed job coalescing", "job.id", id, "error", coalErr)
 		}
 		if err := s.events.PublishEvent(ctx, id, "failed", "recovery retry limit exceeded"); err != nil {
 			return sharederr.EnsureAppError(err, recoveryErr.ErrCodeEventPublishFailed, ErrTypeRecovery)
 		}
-		return nil
+		return errors.Join(idemErr, coalErr)
+	}
+	ready, err := s.coalescing.RestoreJob(ctx, id, job.UserID)
+	if err != nil || !ready {
+		return err
 	}
 	next = job.RetryCount + 1
 	claimed, err := s.queue.RequeueIfExpired(ctx, id, job.UserID, cutoff)
@@ -216,6 +256,9 @@ func (s *RecoveryService) Start(ctx context.Context) error {
 			case <-recoveryCtx.Done():
 				return
 			case <-ticker.C:
+				if err := s.coalescing.ReconcileTerminal(recoveryCtx); err != nil {
+					s.logger.WarnContext(recoveryCtx, "terminal coalescing reconciliation failed", "error", err)
+				}
 				if err := s.Sweep(recoveryCtx); err != nil {
 					s.logger.WarnContext(recoveryCtx, "recovery sweep failed", "error", err)
 				}

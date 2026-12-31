@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"efficient-request-queueing-for-llm-inference/internal/inference/infrastructure/coalescing"
 	inferenceConfig "efficient-request-queueing-for-llm-inference/internal/inference/infrastructure/config"
 	idempotency "efficient-request-queueing-for-llm-inference/internal/inference/infrastructure/idempotency"
 	job "efficient-request-queueing-for-llm-inference/internal/job"
@@ -96,8 +97,9 @@ func newHarness(t *testing.T) *harness {
 	queueAdapter := recoveryAdapters.NewSchedulerAdapter(sm.RecoveryService)
 	idempotencyAdapter := recoveryAdapters.NewIdempotencyStatusAdapter(ide)
 	eventsAdapter := recoveryAdapters.NewEventsAdapter(smStream.Publisher())
-	service := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
-	serviceB := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
+	coalescingAdapter := recoveryAdapters.NewCoalescingAdapter(coalescing.NewCoalescingService(r, jm.JobReader), jm.JobCreator)
+	service := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, coalescingAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
+	serviceB := recovery.NewRecoveryService(queueAdapter, ja, ja, ja, idempotencyAdapter, coalescingAdapter, eventsAdapter, time.Second, 100, time.Second, 20, logger, testenv.NoopRecoveryMetrics{})
 	t.Cleanup(pg.Close)
 	return &harness{r: r, pg: pg, jobs: jm.JobCreator, reader: jm.JobReader, queue: sm.QueueService, claimer: sm.JobClaimerService, service: service, serviceB: serviceB, idem: ide}
 }
@@ -254,6 +256,9 @@ func TestR01ExpiredLeaseRequeuesAndRetries(t *testing.T) {
 	if occurrences(queue(t, h, u), id) != 1 || processing(t, h, id) {
 		t.Fatalf("queue/processing invariant failed")
 	}
+	if ttl, err := h.r.TTL(context.Background(), "coalescing:job:"+id).Result(); err != nil || ttl != time.Duration(-1) {
+		t.Fatalf("retry lost coalescing association: TTL=%v, error=%v", ttl, err)
+	}
 }
 func TestR02NonExpiredLeaseUntouched(t *testing.T) {
 	h := newHarness(t)
@@ -271,6 +276,7 @@ func TestR03RetryExhaustionFails(t *testing.T) {
 	h := newHarness(t)
 	u := user(t, h)
 	id := newJob(t, h, u)
+	seedCoalescing(t, h, u, id)
 	retry(t, h, id, 3)
 	seedIdem(t, h, u, id)
 	crashClaim(t, h, id, u)
@@ -283,11 +289,13 @@ func TestR03RetryExhaustionFails(t *testing.T) {
 	if terminalEvent(t, h, id, "failed") != 1 {
 		t.Fatal("expected exactly one failed event")
 	}
+	assertCoalescingReleased(t, h, id)
 }
 func TestR04CompletionMarkerReconciles(t *testing.T) {
 	h := newHarness(t)
 	u := user(t, h)
 	id := newJob(t, h, u)
+	seedCoalescing(t, h, u, id)
 	seedIdem(t, h, u, id)
 	c, cancel := ctx()
 	defer cancel()
@@ -295,6 +303,7 @@ func TestR04CompletionMarkerReconciles(t *testing.T) {
 		t.Fatal(err)
 	}
 	sweep(t, h, h.service.ReconcileCompleted)
+	assertCoalescingReleased(t, h, id)
 	if s := snapshot(t, h, id); s.Status != "completed" {
 		t.Fatalf("status=%+v", s)
 	}
@@ -343,6 +352,50 @@ func TestR07GenuineOrphanRequeued(t *testing.T) {
 	sweep(t, h, h.service.SweepOrphans)
 	if occurrences(queue(t, h, u), id) != 1 {
 		t.Fatal("orphan was not enqueued exactly once")
+	}
+	if ttl, err := h.r.TTL(context.Background(), "coalescing:job:"+id).Result(); err != nil || ttl != time.Duration(-1) {
+		t.Fatalf("orphan association not restored: TTL=%v, error=%v", ttl, err)
+	}
+}
+
+func TestOrphanCoalescingConflictDefersUntilOwnerFinishes(t *testing.T) {
+	h := newHarness(t)
+	u := user(t, h)
+	owner := newJob(t, h, u)
+	orphan := newJob(t, h, u)
+	seedCoalescing(t, h, u, owner)
+	age(t, h, orphan, time.Now().Add(-2*time.Second))
+	sweep(t, h, h.service.SweepOrphans)
+	if slices.Contains(queue(t, h, u), orphan) {
+		t.Fatal("conflicting orphan enqueued")
+	}
+	c, cancel := ctx()
+	defer cancel()
+	if err := h.jobs.MarkCompleted(c, owner, 1); err != nil {
+		t.Fatal(err)
+	}
+	sweep(t, h, h.service.SweepOrphans)
+	if occurrences(queue(t, h, u), orphan) != 1 {
+		t.Fatal("orphan did not recover after owner completed")
+	}
+	assertCoalescingReleased(t, h, owner)
+}
+
+func seedCoalescing(t *testing.T, h *harness, userID, jobID string) {
+	t.Helper()
+	service := coalescing.NewCoalescingService(h.r, h.reader)
+	c, cancel := ctx()
+	defer cancel()
+	ready, err := service.RestoreJob(c, jobID, userID, "recovery", "model")
+	if err != nil || !ready {
+		t.Fatalf("seed coalescing: %v, %v", ready, err)
+	}
+}
+
+func assertCoalescingReleased(t *testing.T, h *harness, jobID string) {
+	t.Helper()
+	if n, err := h.r.Exists(context.Background(), "coalescing:job:"+jobID).Result(); err != nil || n != 0 {
+		t.Fatalf("coalescing reverse key exists: %d, %v", n, err)
 	}
 }
 func TestR08RecentJobNotSwept(t *testing.T) {

@@ -31,6 +31,7 @@ type workerPool struct {
 	streamPublisher    domain.StreamPublisher
 	queueService       domain.Queue
 	idempotencyUpdater domain.IdempotencyStatusUpdater
+	coalescingReleaser domain.CoalescingReleaser
 	metrics            domain.MetricsRecorder
 	logger             *slog.Logger
 
@@ -49,6 +50,7 @@ func NewWorkerPool(
 	streamPublisher domain.StreamPublisher,
 	queueService domain.Queue,
 	idempotencyUpdater domain.IdempotencyStatusUpdater,
+	coalescingReleaser domain.CoalescingReleaser,
 	metrics domain.MetricsRecorder,
 	logger *slog.Logger,
 ) (public.WorkerPool, error) {
@@ -94,8 +96,20 @@ func NewWorkerPool(
 		streamPublisher:    streamPublisher,
 		queueService:       queueService,
 		idempotencyUpdater: idempotencyUpdater,
+		coalescingReleaser: coalescingReleaser,
 		metrics:            metrics,
 		logger:             logger}, nil
+}
+
+func (w *workerPool) updateTerminalClaims(ctx context.Context, claim *domain.JobClaimResult, status string) {
+	if err := w.idempotencyUpdater.TransitionStatus(ctx, claim.UserID, claim.JobID, status); err != nil {
+		w.logger.ErrorContext(ctx, "failed to update terminal idempotency", "job.id", claim.JobID, "status", status, "error", err)
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := w.coalescingReleaser.ReleaseJob(cleanupCtx, claim.JobID); err != nil {
+		w.logger.ErrorContext(cleanupCtx, "failed to release terminal coalescing claim", "job.id", claim.JobID, "error", err)
+	}
 }
 
 func (w *workerPool) Start(parent context.Context) error {
@@ -373,10 +387,8 @@ func (w *workerPool) processJob(ctx context.Context, workerID int) (resultErr er
 
 		if markErr := w.jobRepo.MarkFailed(cleanupCtx, claim.JobID, int(retryPolicy.MaxAttempts)); markErr != nil {
 			w.logger.ErrorContext(jobCtx, "failed to mark job as failed", "worker.id", workerID, "job.id", claim.JobID, "error", markErr)
-		}
-
-		if err := w.idempotencyUpdater.TransitionStatus(cleanupCtx, claim.UserID, claim.JobID, "failed"); err != nil {
-			w.logger.ErrorContext(jobCtx, "failed to mark idempotency as failed", "worker.id", workerID, "job.id", claim.JobID, "error", err)
+		} else {
+			w.updateTerminalClaims(cleanupCtx, claim, "failed")
 		}
 
 		if err := w.queueService.Release(cleanupCtx, claim.JobID); err != nil {
@@ -496,11 +508,11 @@ func (w *workerPool) processJob(ctx context.Context, workerID int) (resultErr er
 				"job.id", claim.JobID,
 				"error", markErr,
 			)
-		} else if w.metrics != nil {
-			w.metrics.JobFailed()
-		}
-		if err := w.idempotencyUpdater.TransitionStatus(cleanupCtx, claim.UserID, claim.JobID, "failed"); err != nil {
-			w.logger.ErrorContext(jobCtx, "failed to mark idempotency as failed", "worker.id", workerID, "job.id", claim.JobID, "error", err)
+		} else {
+			if w.metrics != nil {
+				w.metrics.JobFailed()
+			}
+			w.updateTerminalClaims(cleanupCtx, claim, "failed")
 		}
 
 		if err := w.queueService.Release(cleanupCtx, claim.JobID); err != nil {
@@ -558,9 +570,7 @@ func (w *workerPool) processJob(ctx context.Context, workerID int) (resultErr er
 
 	stopHeartbeatAndWait()
 
-	if err := w.idempotencyUpdater.TransitionStatus(onSuccessCleanupCtx, claim.UserID, claim.JobID, "completed"); err != nil {
-		w.logger.ErrorContext(onSuccessCleanupCtx, "failed to mark idempotency as completed", "worker.id", workerID, "job.id", claim.JobID, "error", err)
-	}
+	w.updateTerminalClaims(onSuccessCleanupCtx, claim, "completed")
 
 	if w.streamPublisher != nil {
 		if publishErr := w.streamPublisher.Close(onSuccessCleanupCtx, claim.JobID); publishErr != nil {
