@@ -16,6 +16,7 @@ import (
 	"efficient-request-queueing-for-llm-inference/internal/inference/public"
 	transport "efficient-request-queueing-for-llm-inference/internal/inference/transport"
 	"efficient-request-queueing-for-llm-inference/internal/inference/usecase"
+	jobPublic "efficient-request-queueing-for-llm-inference/internal/job/public"
 )
 
 type InferenceDeps struct {
@@ -23,6 +24,7 @@ type InferenceDeps struct {
 	TokenValidationService ports.AccessTokenValidator
 	AdmissionService       ports.RequestAdmitter
 	JobService             ports.JobService
+	JobReader              jobPublic.JobReader
 	QueueService           ports.Enqueuer
 	Metrics                domain.MetricsRecorder
 }
@@ -30,8 +32,9 @@ type InferenceDeps struct {
 type InferenceConfig = inferenceConfig.InferenceConfig
 
 type Module struct {
-	InferenceHandler *transport.SubmitInferenceHandler
-	IdompService     public.IdempotencyService
+	InferenceHandler  *transport.SubmitInferenceHandler
+	IdompService      public.IdempotencyService
+	CoalescingService public.CoalescingRecoveryService
 }
 
 func NewInferenceModule(
@@ -51,6 +54,9 @@ func NewInferenceModule(
 	if deps.JobService == nil {
 		return nil, fmt.Errorf("inference dependencies: job service must not be nil")
 	}
+	if deps.JobReader == nil {
+		return nil, fmt.Errorf("inference dependencies: job reader must not be nil")
+	}
 	if deps.QueueService == nil {
 		return nil, fmt.Errorf("inference dependencies: queue service must not be nil")
 	}
@@ -68,7 +74,7 @@ func NewInferenceModule(
 	}
 
 	idempotencyService := idempotency.NewRedisStore(deps.RedisClient, cfg)
-	coalescingService := coalescing.NewCoalescingService(deps.RedisClient)
+	coalescingService := coalescing.NewCoalescingService(deps.RedisClient, deps.JobReader)
 	hashingService := hash.NewHasher()
 	inferenceUseCase := usecase.NewInferenceUseCase(
 		deps.AdmissionService,
@@ -82,8 +88,9 @@ func NewInferenceModule(
 		deps.Metrics,
 	)
 	return &Module{
-		InferenceHandler: transport.NewSubmitInferenceHandler(inferenceUseCase, deps.TokenValidationService, logger),
-		IdompService:     idempotencyService,
+		InferenceHandler:  transport.NewSubmitInferenceHandler(inferenceUseCase, deps.TokenValidationService, logger),
+		IdompService:      idempotencyService,
+		CoalescingService: coalescingService,
 	}, nil
 
 }

@@ -70,6 +70,10 @@ type IdempotencyStatusUpdater interface {
 	TransitionStatus(ctx context.Context, userID, jobID, status string) error
 }
 
+type CoalescingReleaser interface {
+	ReleaseJob(ctx context.Context, jobID string) error
+}
+
 type MetricsRecorder interface {
 	JobStarted()
 	JobEnded()

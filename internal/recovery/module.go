@@ -18,6 +18,7 @@ type RecoveryDeps struct {
 	Statuses    domain.StatusWriter
 	Policies    domain.Policies
 	Idempotency domain.IdempotencyFailure
+	Coalescing  domain.CoalescingLifecycle
 	Events      domain.Events
 	Metrics     domain.MetricsRecorder
 }
@@ -37,6 +38,9 @@ func NewRecoveryModule(deps RecoveryDeps, cfg recoveryConfig.RecoveryConfig, log
 	}
 	if deps.Idempotency == nil {
 		return nil, fmt.Errorf("recovery dependencies: idempotency must not be nil")
+	}
+	if deps.Coalescing == nil {
+		return nil, fmt.Errorf("recovery dependencies: coalescing lifecycle must not be nil")
 	}
 	if deps.Events == nil {
 		return nil, fmt.Errorf("recovery dependencies: events must not be nil")
@@ -63,6 +67,7 @@ func NewRecoveryModule(deps RecoveryDeps, cfg recoveryConfig.RecoveryConfig, log
 		deps.Statuses,
 		deps.Policies,
 		deps.Idempotency,
+		deps.Coalescing,
 		deps.Events,
 		cfg.SweepInterval,
 		cfg.BatchSize,

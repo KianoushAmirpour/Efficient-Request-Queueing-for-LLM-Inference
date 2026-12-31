@@ -18,6 +18,7 @@ type WorkerDeps struct {
 	StreamPublisher    domain.StreamPublisher
 	QueueService       domain.Queue
 	IdempotencyUpdater domain.IdempotencyStatusUpdater
+	CoalescingReleaser domain.CoalescingReleaser
 	Metrics            domain.MetricsRecorder
 }
 
@@ -50,6 +51,9 @@ func NewWorkerModule(
 	if deps.IdempotencyUpdater == nil {
 		return nil, fmt.Errorf("worker dependencies: idempotency updater must not be nil")
 	}
+	if deps.CoalescingReleaser == nil {
+		return nil, fmt.Errorf("worker dependencies: coalescing releaser must not be nil")
+	}
 	if logger == nil {
 		return nil, fmt.Errorf("worker logger must not be nil")
 	}
@@ -62,6 +66,7 @@ func NewWorkerModule(
 		deps.StreamPublisher,
 		deps.QueueService,
 		deps.IdempotencyUpdater,
+		deps.CoalescingReleaser,
 		deps.Metrics,
 		logger,
 	)

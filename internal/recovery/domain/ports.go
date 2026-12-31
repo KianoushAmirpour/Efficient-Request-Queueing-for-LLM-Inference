@@ -50,6 +50,16 @@ type IdempotencyFailure interface {
 	TransitionStatus(ctx context.Context, jobID, status string) (bool, error)
 }
 
+type CoalescingReleaser interface {
+	ReleaseJob(ctx context.Context, jobID string) error
+}
+
+type CoalescingLifecycle interface {
+	CoalescingReleaser
+	RestoreJob(ctx context.Context, jobID, userID string) (bool, error)
+	ReconcileTerminal(ctx context.Context) error
+}
+
 type Events interface {
 	PublishEvent(ctx context.Context, jobID, eventType, data string) error
 	Close(ctx context.Context, jobID string) error

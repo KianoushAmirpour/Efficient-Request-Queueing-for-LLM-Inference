@@ -135,6 +135,7 @@ func composeModules(
 			TokenValidationService: tokenServiceAdapter,
 			AdmissionService:       admissionAdapter,
 			JobService:             jobAdapter,
+			JobReader:              jobModule.JobReader,
 			QueueService:           queueServiceAdapter,
 			Metrics:                inferenceAdapters.NewMetricsAdapter(metricsModule.WorkloadMetrics),
 		},
@@ -181,6 +182,7 @@ func composeModules(
 		Statuses:    jobRecoveryAdapter,
 		Policies:    jobRecoveryAdapter,
 		Idempotency: idempotencyAdapter,
+		Coalescing:  recoveryAdapters.NewCoalescingAdapter(inferenceModule.CoalescingService, jobModule.JobCreator),
 		Events:      recoveryAdapters.NewEventsAdapter(streamModule.Publisher()),
 		Metrics:     recoveryAdapters.NewMetricsAdapter(metricsModule.RecoveryMetrics, metricsModule.RecoveryRetryMetrics, metricsModule.JobTerminalMetrics),
 	}, *appCfg.RecoveryCfg, logger)
@@ -200,6 +202,7 @@ func composeModules(
 			StreamPublisher:    streamPublisherAdapter,
 			QueueService:       queueAdapter,
 			IdempotencyUpdater: idempotencyStatusAdapter,
+			CoalescingReleaser: workerAdapters.NewCoalescingAdapter(inferenceModule.CoalescingService),
 			Metrics:            workerAdapters.NewMetricsAdapter(metricsModule.WorkerMetrics, metricsModule.JobRetryMetrics, metricsModule.JobTerminalMetrics),
 		},
 		appCfg.WorkerCfg.Worker,

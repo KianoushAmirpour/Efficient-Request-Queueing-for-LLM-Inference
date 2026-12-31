@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	inferenceDomain "efficient-request-queueing-for-llm-inference/internal/inference/domain"
+	"efficient-request-queueing-for-llm-inference/internal/inference/infrastructure/coalescing"
+	jobPublic "efficient-request-queueing-for-llm-inference/internal/job/public"
 	"github.com/redis/go-redis/v9"
 
 	scheduler "efficient-request-queueing-for-llm-inference/internal/scheduler"
@@ -38,16 +41,28 @@ type harness struct {
 type jobs struct {
 	mu         sync.Mutex
 	payload    workerDomain.JobPayload
+	payloadErr error
 	policy     workerDomain.InferenceRetryPolicy
 	status     string
 	retryCount int
+}
+
+type jobReader struct {
+	jobPublic.JobReader
+	jobs *jobs
+}
+
+func (r jobReader) GetByID(_ context.Context, jobID string) (jobPublic.JobSnapshot, error) {
+	r.jobs.mu.Lock()
+	defer r.jobs.mu.Unlock()
+	return jobPublic.JobSnapshot{JobID: jobID, UserID: r.jobs.payload.UserID, Status: r.jobs.status}, nil
 }
 
 func (j *jobs) Payload(context.Context, *workerDomain.JobClaimResult) (*workerDomain.JobPayload, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p := j.payload
-	return &p, nil
+	return &p, j.payloadErr
 }
 func (j *jobs) GetRetryPolicy(context.Context, string) (workerDomain.InferenceRetryPolicy, error) {
 	j.mu.Lock()
@@ -80,12 +95,18 @@ func (i *idempotency) TransitionStatus(context.Context, string, string, string) 
 }
 
 type generator struct {
-	mu       sync.Mutex
-	calls    int
-	outcomes []error
+	mu             sync.Mutex
+	calls          int
+	outcomes       []error
+	beforeGenerate func() error
 }
 
 func (g *generator) GenerateStream(_ context.Context, _ workerDomain.GenerationInput, onChunk func(workerDomain.StreamChunk) error) error {
+	if g.beforeGenerate != nil {
+		if err := g.beforeGenerate(); err != nil {
+			return err
+		}
+	}
 	g.mu.Lock()
 	n := g.calls
 	g.calls++
@@ -129,10 +150,26 @@ func run(t *testing.T, h *harness, j *jobs, g *generator, jobID, userID string) 
 	t.Helper()
 	idem := &idempotency{}
 	ctx := context.Background()
+	coal := coalescing.NewCoalescingService(h.redis, jobReader{jobs: j})
+	decision, err := coal.TryCoalesce(ctx, userID, 1, "owner", time.Minute)
+	if err != nil || decision.Action != inferenceDomain.PROCEED {
+		t.Fatalf("claim: %+v, %v", decision, err)
+	}
+	if err := coal.BindJob(ctx, userID, 1, "owner", jobID); err != nil {
+		t.Fatal(err)
+	}
+	g.beforeGenerate = func() error {
+		value, err := h.redis.Get(ctx, "coalescing:"+userID+":inference:1").Result()
+		if err != nil || value != "job:"+jobID {
+			t.Errorf("processing or retry lost coalescing claim: %q, %v", value, err)
+			return errors.New("coalescing claim lost")
+		}
+		return nil
+	}
 	if _, err := h.queue.Enqueue(ctx, schedulerPublic.QueueEntry{JobID: jobID, UserID: userID}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := worker.NewWorkerModule(worker.WorkerDeps{JobClaimer: workerAdapters.NewJobClaimerAdapter(h.claimer), JobService: j, InferenceService: g, StreamPublisher: h.publisher, QueueService: workerAdapters.NewQueueAdapter(h.queue), IdempotencyUpdater: idem}, config(), slog.Default())
+	m, err := worker.NewWorkerModule(worker.WorkerDeps{JobClaimer: workerAdapters.NewJobClaimerAdapter(h.claimer), JobService: j, InferenceService: g, StreamPublisher: h.publisher, QueueService: workerAdapters.NewQueueAdapter(h.queue), IdempotencyUpdater: idem, CoalescingReleaser: workerAdapters.NewCoalescingAdapter(coal)}, config(), slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,6 +195,9 @@ func run(t *testing.T, h *harness, j *jobs, g *generator, jobID, userID string) 
 	defer cancel()
 	if err := m.Stop(stopCtx); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := h.redis.Exists(ctx, "coalescing:"+userID+":inference:1", "coalescing:job:"+jobID).Result(); err != nil || n != 0 {
+		t.Fatalf("terminal coalescing keys remaining = %d, %v", n, err)
 	}
 	replayCtx, replayCancel := context.WithTimeout(ctx, time.Second)
 	defer replayCancel()
@@ -215,6 +255,13 @@ func TestNonTransientFailure(t *testing.T) {
 	if g.Calls() != 1 {
 		t.Fatalf("calls=%d want 1", g.Calls())
 	}
+	assertState(t, h, j, "job", "user", "failed", false)
+}
+
+func TestUnrecoverablePayloadErrorReleasesCoalescing(t *testing.T) {
+	h := newHarness(t)
+	j := &jobs{payload: workerDomain.JobPayload{JobID: "job", UserID: "user"}, payloadErr: errors.New("invalid payload"), policy: workerDomain.InferenceRetryPolicy{MaxAttempts: 1}}
+	run(t, h, j, &generator{}, "job", "user")
 	assertState(t, h, j, "job", "user", "failed", false)
 }
 
